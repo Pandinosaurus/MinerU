@@ -1,154 +1,257 @@
+# Copyright (c) Opendatalab. All rights reserved.
 import re
+from collections.abc import Iterator
+from dataclasses import dataclass
 
-LEFT_PATTERN = re.compile(r'(\\left)(\S*)')
-RIGHT_PATTERN = re.compile(r'(\\right)(\S*)')
-LEFT_COUNT_PATTERN = re.compile(r'\\left(?![a-zA-Z])')
-RIGHT_COUNT_PATTERN = re.compile(r'\\right(?![a-zA-Z])')
-LEFT_RIGHT_REMOVE_PATTERN = re.compile(r'\\left\.?|\\right\.?')
+_SINGLE_CHAR_DELIMITERS = frozenset("()[]|/.<>⌊⌋⌈⌉⟨⟩⟮⟯⎰⎱")
+_CONTROL_SYMBOL_DELIMITERS = frozenset({r"\{", r"\}", r"\|"})
+_CONTROL_WORD_DELIMITERS = frozenset({
+    r"\langle", r"\rangle", r"\lang", r"\rang", r"\lfloor", r"\rfloor", r"\lceil", r"\rceil",
+    r"\lvert", r"\rvert", r"\lVert", r"\rVert", r"\vert", r"\Vert", r"\backslash",
+    r"\lbrace", r"\rbrace", r"\lbrack", r"\rbrack", r"\lparen", r"\rparen", r"\lt", r"\gt",
+    r"\uparrow", r"\downarrow", r"\updownarrow", r"\Uparrow", r"\Downarrow", r"\Updownarrow",
+    r"\uarr", r"\uArr", r"\Uarr", r"\darr", r"\dArr", r"\Darr",
+    r"\lgroup", r"\rgroup", r"\lmoustache", r"\rmoustache",
+})
+_DELIMITERS = _SINGLE_CHAR_DELIMITERS | _CONTROL_SYMBOL_DELIMITERS | _CONTROL_WORD_DELIMITERS
+_DELIMITER_TOKEN = re.compile(r"\\[A-Za-z]+|\\.|.", re.DOTALL)
+_DELIMITER_COMMAND = re.compile(r"\\(?:left|right|middle)(?![A-Za-z])")
 
-def fix_latex_left_right(s, fix_delimiter=True):
-    """
-    修复LaTeX中的\\left和\\right命令
-    1. 确保它们后面跟有效分隔符
-    2. 平衡\\left和\\right的数量
-    """
-    # 白名单分隔符
-    valid_delims_list = [r'(', r')', r'[', r']', r'{', r'}', r'/', r'|',
-                         r'\{', r'\}', r'\lceil', r'\rceil', r'\lfloor',
-                         r'\rfloor', r'\backslash', r'\uparrow', r'\downarrow',
-                         r'\Uparrow', r'\Downarrow', r'\|', r'\.']
 
-    # 为\left后缺失有效分隔符的情况添加点
-    def fix_delim(match, is_left=True):
-        cmd = match.group(1)  # \left 或 \right
-        rest = match.group(2) if len(match.groups()) > 1 else ""
-        if not rest or rest not in valid_delims_list:
-            return cmd + "."
-        return match.group(0)
+def _is_latex_letter(char: str) -> bool:
+    """判断字符是否属于 LaTeX 控制词使用的 ASCII 字母。"""
+    return ("a" <= char <= "z") or ("A" <= char <= "Z")
 
-    # 使用更精确的模式匹配\left和\right命令
-    # 确保它们是独立的命令，不是其他命令的一部分
-    # 使用预编译正则和统一回调函数
+
+def _ends_with_control_word(chunks: list[str]) -> bool:
+    """逆向检查已输出的末尾字母和连续反斜线，判断是否需要隔开控制词。"""
+    tail = (char for chunk in reversed(chunks) for char in reversed(chunk))
+    char = next(tail, "")
+    if not _is_latex_letter(char):
+        return False
+    while _is_latex_letter(char):
+        char = next(tail, "")
+    backslashes = 0
+    while char == "\\":
+        backslashes += 1
+        char = next(tail, "")
+    return backslashes % 2 == 1
+
+
+def _skip_whitespace(text: str, pos: int) -> int:
+    """跳过 KaTeX 忽略的 ASCII 空白。"""
+    while pos < len(text) and text[pos] in " \t\r\n":
+        pos += 1
+    return pos
+
+
+def _has_following_script(text: str, end: int) -> bool:
+    """检查分隔符后的首个非空白字符是否为上下标或撇号。"""
+    pos = _skip_whitespace(text, end)
+    return pos < len(text) and text[pos] in "^_'"
+
+
+def _parse_delimiter_end(latex_formula: str, pos: int) -> int | None:
+    """跳过命令后的空白，仅在识别到完整分隔符时返回其结束位置。"""
+    token = _DELIMITER_TOKEN.match(latex_formula, _skip_whitespace(latex_formula, pos))
+    return token.end() if token and token[0] in _DELIMITERS else None
+
+
+def _match_left_right_command(latex_formula: str, pos: int, *, include_middle: bool = False) -> tuple[str, int, bool] | None:
+    """识别未转义的独立定界命令，返回名称、结束位置及分隔符是否有效。"""
+    match = _DELIMITER_COMMAND.match(latex_formula, pos)
+    if not match or (match[0] == r"\middle" and not include_middle) or is_escaped(latex_formula, pos):
+        return None
+    end = _parse_delimiter_end(latex_formula, match.end())
+    return match[0], end or match.end(), end is not None
+
+
+def _iter_left_right_commands(s: str, *, include_middle: bool = False) -> Iterator[tuple[int, str, int, bool]]:
+    """按原文顺序遍历定界命令及其分隔符，供补写、计数和移除共用。"""
+    i = 0
+    while (i := s.find("\\", i)) != -1:
+        match = _match_left_right_command(s, i, include_middle=include_middle)
+        if match is None:
+            i += 1
+        else:
+            name, end, has_delimiter = match
+            yield i, name, end, has_delimiter
+            i = end
+
+
+def _fix_left_right_delimiters(s: str) -> str:
+    """在缺少分隔符的命令后插入点，保留相邻空白和其他标记。"""
+    insertions = {end: ["."] for _, _, end, has_delimiter in _iter_left_right_commands(s) if not has_delimiter}
+    return _apply_delimiter_edits(s, set(), insertions, set())
+
+
+def _remove_left_right_commands(s: str) -> str:
+    """去掉失衡的定界命令和空分隔符，保留所有可见分隔符。"""
+    removed: set[int] = set()
+    empty_base_positions: set[int] = set()
+    open_lefts = 0
+    for pos, name, end, has_delimiter in _iter_left_right_commands(s, include_middle=True):
+        if name == r"\left":
+            open_lefts += 1
+        elif name == r"\right":
+            open_lefts = max(0, open_lefts - 1)
+        elif open_lefts == 0:
+            continue
+        is_same_line_null = has_delimiter and s[end - 1] == "." and "\n" not in s[pos:end]
+        stop = end if is_same_line_null else pos + len(name)
+        if is_same_line_null and _has_following_script(s, end):
+            empty_base_positions.add(pos)
+        removed.update(range(pos, stop))
+    return _apply_delimiter_edits(s, removed, {}, empty_base_positions)
+
+
+def fix_latex_left_right(s: str, fix_delimiter: bool = True) -> str:
+    """按需补齐分隔符；数量失衡时移除定界命令，否则修复跨组配对。"""
     if fix_delimiter:
-        s = LEFT_PATTERN.sub(lambda m: fix_delim(m, True), s)
-        s = RIGHT_PATTERN.sub(lambda m: fix_delim(m, False), s)
-
-    # 更精确地计算\left和\right的数量
-    left_count = len(LEFT_COUNT_PATTERN.findall(s))  # 不匹配\lefteqn等
-    right_count = len(RIGHT_COUNT_PATTERN.findall(s))  # 不匹配\rightarrow等
-
-    if left_count == right_count:
-        # 如果数量相等，检查是否在同一组
-        return fix_left_right_pairs(s)
-        # return s
-    else:
-        # 如果数量不等，移除所有\left和\right
-        # logger.debug(f"latex:{s}")
-        # logger.warning(f"left_count: {left_count}, right_count: {right_count}")
-        return LEFT_RIGHT_REMOVE_PATTERN.sub('', s)
+        s = _fix_left_right_delimiters(s)
+    balance = sum(1 if name == r"\left" else -1 for _, name, _, _ in _iter_left_right_commands(s))
+    return _remove_left_right_commands(s) if balance else fix_left_right_pairs(s)
 
 
-def fix_left_right_pairs(latex_formula):
-    """
-    检测并修复LaTeX公式中\\left和\\right不在同一组的情况
+@dataclass
+class _DelimiterPair:
+    """保存左命令及父配对索引，遇到右命令时记录其位置和深度。"""
 
-    Args:
-        latex_formula (str): 输入的LaTeX公式
+    left_pos: int
+    left_end: int
+    left_has_delim: bool
+    left_depth: int
+    parent_idx: int | None
+    right: tuple[int, int, int, bool] | None = None
 
-    Returns:
-        str: 修复后的LaTeX公式
-    """
-    # 用于跟踪花括号嵌套层级
-    brace_stack = []
-    # 用于存储\left信息: (位置, 深度, 分隔符)
-    left_stack = []
-    # 存储需要调整的\right信息: (开始位置, 结束位置, 目标位置)
-    adjustments = []
 
+def fix_left_right_pairs(latex_formula: str) -> str:
+    """按花括号深度修复跨组配对，保留可见分隔符所带的上下标。"""
+    brace_stack: list[int] = []
+    left_stack: list[int] = []
+    pairs: list[_DelimiterPair] = []
+    middle_spans: dict[int, list[tuple[int, int, bool]]] = {}
     i = 0
     while i < len(latex_formula):
-        # 检查是否是转义字符
-        if i > 0 and latex_formula[i - 1] == '\\':
-            backslash_count = 0
-            j = i - 1
-            while j >= 0 and latex_formula[j] == '\\':
-                backslash_count += 1
-                j -= 1
-
-            if backslash_count % 2 == 1:
-                i += 1
-                continue
-
-        # 检测\left命令
-        if i + 5 < len(latex_formula) and latex_formula[i:i + 5] == "\\left" and i + 5 < len(latex_formula):
-            delimiter = latex_formula[i + 5]
-            left_stack.append((i, len(brace_stack), delimiter))
-            i += 6  # 跳过\left和分隔符
+        char = latex_formula[i]
+        if char == "\\" and (match := _match_left_right_command(latex_formula, i, include_middle=True)):
+            name, end, has_delim = match
+            if name == r"\left":
+                parent = left_stack[-1] if left_stack else None
+                left_stack.append(len(pairs))
+                pairs.append(_DelimiterPair(i, end, has_delim, len(brace_stack), parent))
+            elif left_stack and name == r"\middle":
+                middle_spans.setdefault(left_stack[-1], []).append((i, end, has_delim))
+            elif left_stack:
+                pairs[left_stack.pop()].right = (i, end, len(brace_stack), has_delim)
+            i = end
             continue
-
-        # 检测\right命令
-        elif i + 6 < len(latex_formula) and latex_formula[i:i + 6] == "\\right" and i + 6 < len(latex_formula):
-            delimiter = latex_formula[i + 6]
-
-            if left_stack:
-                left_pos, left_depth, left_delim = left_stack.pop()
-
-                # 如果\left和\right不在同一花括号深度
-                if left_depth != len(brace_stack):
-                    # 找到\left所在花括号组的结束位置
-                    target_pos = find_group_end(latex_formula, left_pos, left_depth)
-                    if target_pos != -1:
-                        # 记录需要移动的\right
-                        adjustments.append((i, i + 7, target_pos))
-
-            i += 7  # 跳过\right和分隔符
-            continue
-
-        # 处理花括号
-        if latex_formula[i] == '{':
+        if char == "{" and not is_escaped(latex_formula, i):
             brace_stack.append(i)
-        elif latex_formula[i] == '}':
-            if brace_stack:
-                brace_stack.pop()
-
+        elif char == "}" and brace_stack and not is_escaped(latex_formula, i):
+            brace_stack.pop()
         i += 1
 
-    # 应用调整，从后向前处理以避免索引变化
-    if not adjustments:
-        return latex_formula
+    close_positions: list[int | None] = [None] * len(pairs)
+    adjustments: list[tuple[int, int, int]] = []
+    removed: set[int] = set()
+    empty_base_positions: set[int] = set()
 
-    result = list(latex_formula)
-    adjustments.sort(reverse=True, key=lambda x: x[0])
+    def strip_command(pos: int, name: str, end: int, has_delim: bool) -> None:
+        """移除伸缩命令和空点，留下原位的可见分隔符与空白。"""
+        removed.update(range(pos, pos + len(name)))
+        if has_delim and latex_formula[end - 1] == ".":
+            removed.add(end - 1)
+            if _has_following_script(latex_formula, end):
+                empty_base_positions.add(pos)
 
-    for start, end, target in adjustments:
-        # 提取\right部分
-        right_part = result[start:end]
-        # 从原位置删除
-        del result[start:end]
-        # 在目标位置插入
-        result.insert(target, ''.join(right_part))
+    for idx, pair in enumerate(pairs):
+        if pair.right is None:
+            continue
+        right_pos, right_end, right_depth, right_has_delim = pair.right
+        if pair.left_depth == right_depth:
+            close_positions[idx] = right_pos
+            continue
+        target = find_group_end(latex_formula, pair.left_pos, pair.left_depth)
+        if target == -1:
+            continue
+        ancestor = pair.parent_idx
+        while ancestor is not None:
+            anc_close = close_positions[ancestor]
+            if anc_close is not None and pair.left_pos < anc_close < target:
+                target = anc_close
+            for mid_pos, _, _ in middle_spans.get(ancestor, ()):
+                if pair.left_pos < mid_pos < target:
+                    target = mid_pos
+            ancestor = pairs[ancestor].parent_idx
+        if target > right_pos:
+            for later in pairs[idx + 1 :]:
+                if later.left_pos >= target:
+                    break
+                if later.left_pos > right_pos and later.left_depth == pair.left_depth:
+                    target = later.left_pos
+                    break
 
-    return ''.join(result)
+        if _has_following_script(latex_formula, right_end):
+            if right_has_delim and latex_formula[right_end - 1] != ".":
+                strip_command(pair.left_pos, r"\left", pair.left_end, pair.left_has_delim)
+                strip_command(right_pos, r"\right", right_end, right_has_delim)
+                for pos, end, has_delim in middle_spans.get(idx, ()):
+                    strip_command(pos, r"\middle", end, has_delim)
+                continue
+            empty_base_positions.add(right_pos)
+
+        adjustments.append((right_pos, right_end, target))
+        close_positions[idx] = target
+        for pos, end, has_delim in middle_spans.get(idx, ()):
+            if pos >= target:
+                strip_command(pos, r"\middle", end, has_delim)
+
+    insertions: dict[int, list[str]] = {}
+    for start, end, target in sorted(adjustments):
+        removed.update(range(start, end))
+        insertions.setdefault(target, []).append(latex_formula[start:end])
+    return _apply_delimiter_edits(latex_formula, removed, insertions, empty_base_positions)
 
 
-def find_group_end(text, pos, depth):
-    """查找特定深度的花括号组的结束位置"""
+def _apply_delimiter_edits(s: str, removed: set[int], insertions: dict[int, list[str]], empty_base_positions: set[int]) -> str:
+    """按原文坐标应用修改，防止删除命令后相邻字母并入前一个控制词。"""
+    if not removed and not insertions:
+        return s
+    result: list[str] = []
+    needs_boundary_check = False
+    for index, char in enumerate(s):
+        if index in insertions:
+            result.extend(insertions[index])
+            needs_boundary_check = True
+        if index in empty_base_positions:
+            result.append("{}")
+        if index in removed:
+            needs_boundary_check = True
+            continue
+        if needs_boundary_check and _is_latex_letter(char) and _ends_with_control_word(result):
+            result.append(" ")
+        result.append(char)
+        needs_boundary_check = False
+    result.extend(insertions.get(len(s), ()))
+    return "".join(result)
+
+
+def find_group_end(text: str, pos: int, depth: int) -> int:
+    """查找左命令所在组的右花括号，顶层和未闭合组返回 -1。"""
+    if depth == 0:
+        return -1
     current_depth = depth
-    i = pos
-
-    while i < len(text):
-        if text[i] == '{' and (i == 0 or not is_escaped(text, i)):
+    for i in range(pos, len(text)):
+        if text[i] == "{" and not is_escaped(text, i):
             current_depth += 1
-        elif text[i] == '}' and (i == 0 or not is_escaped(text, i)):
+        elif text[i] == "}" and not is_escaped(text, i):
             current_depth -= 1
             if current_depth < depth:
                 return i
-        i += 1
+    return -1
 
-    return -1  # 未找到对应结束位置
-
-
-def is_escaped(text, pos):
+def is_escaped(text: str, pos: int) -> bool:
     """检查字符是否被转义"""
     backslash_count = 0
     j = pos - 1
@@ -159,98 +262,17 @@ def is_escaped(text, pos):
     return backslash_count % 2 == 1
 
 
-def fix_unbalanced_braces(latex_formula):
-    """
-    检测LaTeX公式中的花括号是否闭合，并删除无法配对的花括号
-
-    Args:
-        latex_formula (str): 输入的LaTeX公式
-
-    Returns:
-        str: 删除无法配对的花括号后的LaTeX公式
-    """
-    stack = []  # 存储左括号的索引
-    unmatched = set()  # 存储不匹配括号的索引
-    i = 0
-
-    while i < len(latex_formula):
-        # 检查是否是转义的花括号
-        if latex_formula[i] in ['{', '}']:
-            # 计算前面连续的反斜杠数量
-            backslash_count = 0
-            j = i - 1
-            while j >= 0 and latex_formula[j] == '\\':
-                backslash_count += 1
-                j -= 1
-
-            # 如果前面有奇数个反斜杠，则该花括号是转义的，不参与匹配
-            if backslash_count % 2 == 1:
-                i += 1
-                continue
-
-            # 否则，该花括号参与匹配
-            if latex_formula[i] == '{':
-                stack.append(i)
-            else:  # latex_formula[i] == '}'
-                if stack:  # 有对应的左括号
-                    stack.pop()
-                else:  # 没有对应的左括号
-                    unmatched.add(i)
-
-        i += 1
-
-    # 所有未匹配的左括号
-    unmatched.update(stack)
-
-    # 构建新字符串，删除不匹配的括号
-    return ''.join(char for i, char in enumerate(latex_formula) if i not in unmatched)
-
-
-def process_latex(input_string):
-    """
-        处理LaTeX公式中的反斜杠：
-        1. 如果\后跟特殊字符(#$%&~_^\\{})或空格，保持不变
-        2. 如果\后跟两个小写字母，保持不变
-        3. 其他情况，在\后添加空格
-
-        Args:
-            input_string (str): 输入的LaTeX公式
-
-        Returns:
-            str: 处理后的LaTeX公式
-        """
-
-    def replace_func(match):
-        # 获取\后面的字符
-        next_char = match.group(1)
-
-        # 如果是特殊字符或空格，保持不变
-        if next_char in "#$%&~_^|\\{} \t\n\r\v\f":
-            return match.group(0)
-
-        # 如果是字母，检查下一个字符
-        if 'a' <= next_char <= 'z' or 'A' <= next_char <= 'Z':
-            pos = match.start() + 2  # \x后的位置
-            if pos < len(input_string) and ('a' <= input_string[pos] <= 'z' or 'A' <= input_string[pos] <= 'Z'):
-                # 下一个字符也是字母，保持不变
-                return match.group(0)
-
-        # 其他情况，在\后添加空格
-        return '\\' + ' ' + next_char
-
-    # 匹配\后面跟一个字符的情况
-    pattern = r'\\(.)'
-
-    return re.sub(pattern, replace_func, input_string)
-
 # 常见的在KaTeX/MathJax中可用的数学环境
 ENV_TYPES = ['array', 'matrix', 'pmatrix', 'bmatrix', 'vmatrix',
              'Bmatrix', 'Vmatrix', 'cases', 'aligned', 'gathered', 'align', 'align*']
 ENV_BEGIN_PATTERNS = {env: re.compile(r'\\begin\{' + env + r'\}') for env in ENV_TYPES}
 ENV_END_PATTERNS = {env: re.compile(r'\\end\{' + env + r'\}') for env in ENV_TYPES}
 ENV_FORMAT_PATTERNS = {env: re.compile(r'\\begin\{' + env + r'\}\{([^}]*)\}') for env in ENV_TYPES}
+MATHRING_FONT_ARGUMENT_PATTERN = re.compile(
+    r"\\mathring(?!\s*\{)\s*(?P<argument>\\mathrm\s*\{[^{}]*\})"
+)
 
-def fix_latex_environments(s):
+def fix_latex_environments(s: str) -> str:
     """
     检测LaTeX中环境（如array）的\\begin和\\end是否匹配
     1. 如果缺少\\begin标签则在开头添加
@@ -276,26 +298,17 @@ def fix_latex_environments(s):
     return s
 
 
-REPLACEMENTS_PATTERNS = {
-    re.compile(r'\\underbar'): r'\\underline',
-    re.compile(r'\\Bar'): r'\\hat',
-    re.compile(r'\\Hat'): r'\\hat',
-    re.compile(r'\\Tilde'): r'\\tilde',
-    re.compile(r'\\slash'): r'/',
-    re.compile(r'\\textperthousand'): r'‰',
-    re.compile(r'\\sun'): r'☉',
-    re.compile(r'\\textunderscore'): r'\\_',
-    re.compile(r'\\fint'): r'⨏',
-    re.compile(r'\\up '): r'\\ ',
-    re.compile(r'\\vline = '): r'\\models ',
-    re.compile(r'\\vDash '): r'\\models ',
-    re.compile(r'\\sq \\sqcup '): r'\\square ',
-    re.compile(r'\\copyright'): r'©',
-}
-QQUAD_PATTERN = re.compile(r'\\qquad(?!\s)')
+def fix_mathring_font_arguments(s: str) -> str:
+    """为 mathring 后未分组的 mathrm 参数补充显式花括号。"""
+
+    def _replace(match: re.Match[str]) -> str:
+        """把单个 mathrm 字体参数包装成 mathring 的完整参数。"""
+        return "\\mathring{" + match.group("argument") + "}"
+
+    return MATHRING_FONT_ARGUMENT_PATTERN.sub(_replace, s)
 
 
-def remove_up_commands(s: str):
+def remove_up_commands(s: str) -> str:
     """Remove unnecessary up commands from LaTeX code."""
     UP_PATTERN = re.compile(r'\\up([a-zA-Z]+)')
     s = UP_PATTERN.sub(
@@ -304,7 +317,7 @@ def remove_up_commands(s: str):
     return s
 
 
-def remove_unsupported_commands(s: str):
+def remove_unsupported_commands(s: str) -> str:
     """Remove unsupported LaTeX commands."""
     COMMANDS_TO_REMOVE_PATTERN = re.compile(
         r'\\(?:lefteqn|boldmath|ensuremath|centering|textsubscript|sides|textsl|textcent|emph|protect|null)')
@@ -312,27 +325,129 @@ def remove_unsupported_commands(s: str):
     return s
 
 
-def latex_rm_whitespace(s: str):
-    """Remove unnecessary whitespace from LaTeX code."""
-    s = fix_unbalanced_braces(s)
-    s = fix_latex_left_right(s)
+def _apply_shared_latex_repairs(s: str, *, fix_delimiter: bool) -> str:
+    """执行公式识别所需的通用 LaTeX 修复步骤。"""
+    s = fix_latex_left_right(s, fix_delimiter=fix_delimiter)
     s = fix_latex_environments(s)
-
+    s = fix_mathring_font_arguments(s)
     s = remove_up_commands(s)
-    s = remove_unsupported_commands(s)
+    return remove_unsupported_commands(s)
 
-    # 应用所有替换
-    for pattern, replacement in REPLACEMENTS_PATTERNS.items():
-        s = pattern.sub(replacement, s)
 
-    # 处理LaTeX中的反斜杠和空格
-    s = process_latex(s)
+def fix_pp_formulanet_latex(s: str) -> str:
+    """执行 PP-FormulaNet 专用 LaTeX 后处理，不补写 left/right 分隔符。"""
+    return _apply_shared_latex_repairs(s, fix_delimiter=False)
 
-    # \qquad后补空格
-    s = QQUAD_PATTERN.sub(r'\\qquad ', s)
 
-    # 如果字符串以反斜杠结尾，去掉最后的反斜杠
-    while s.endswith('\\'):
-        s = s[:-1]
+def largest_power_of_two_leq(value: int) -> int:
+    if value < 1:
+        return 0
+    return 2 ** (value.bit_length() - 1)
 
-    return s
+
+def get_mfr_effective_batch_size(num_items: int, requested_batch_size: int) -> int:
+    return min(
+        requested_batch_size,
+        largest_power_of_two_leq(max(1, num_items)),
+    )
+
+
+def get_mfr_min_dynamic_batch_size(requested_batch_size: int) -> int:
+    return max(16, requested_batch_size // 4)
+
+
+def finalize_mfr_batch_groups(
+    batch_groups: list[list[int]],
+    total_count: int,
+    requested_batch_size: int,
+) -> list[list[int]]:
+    """整理 MFR batch 分组，避免尾部大面积公式被重新合并成超大 batch。"""
+    if not batch_groups:
+        return []
+
+    if len(batch_groups) == 1:
+        if total_count <= 1 or requested_batch_size <= total_count:
+            return batch_groups
+
+        first_group_size = largest_power_of_two_leq(total_count - 1)
+        if first_group_size < 1:
+            return batch_groups
+
+        source_group = batch_groups[0]
+        first_group = source_group[:first_group_size]
+        second_group = source_group[first_group_size:]
+        if not first_group or not second_group:
+            return batch_groups
+        return [first_group, second_group]
+
+    min_dynamic_batch_size = get_mfr_min_dynamic_batch_size(requested_batch_size)
+    while len(batch_groups) >= 3 and len(batch_groups[-1]) < len(batch_groups[-2]):
+        tail_merge_limit = min(
+            requested_batch_size,
+            max(len(batch_groups[-2]), min_dynamic_batch_size),
+        )
+        # 尾部通常聚集最大面积公式，合并后超过安全上限会造成最后 batch 显存峰值过高。
+        if len(batch_groups[-2]) + len(batch_groups[-1]) > tail_merge_limit:
+            break
+        tail_group = batch_groups.pop()
+        batch_groups[-1].extend(tail_group)
+
+    return batch_groups
+
+
+def build_mfr_batch_groups(sorted_areas: list[int], requested_batch_size: int) -> list[list[int]]:
+    if not sorted_areas:
+        return []
+
+    total_count = len(sorted_areas)
+    effective_batch_size = get_mfr_effective_batch_size(
+        total_count,
+        requested_batch_size,
+    )
+    if effective_batch_size < 1:
+        return []
+
+    min_dynamic_batch_size = get_mfr_min_dynamic_batch_size(requested_batch_size)
+    batch_groups = []
+    if total_count < min_dynamic_batch_size:
+        batch_groups.append(list(range(total_count)))
+        return finalize_mfr_batch_groups(
+            batch_groups,
+            total_count,
+            requested_batch_size,
+        )
+
+    base_mean_area = sum(sorted_areas[:effective_batch_size]) / effective_batch_size
+    cursor = 0
+
+    while cursor < total_count:
+        remaining_count = total_count - cursor
+        if remaining_count < min_dynamic_batch_size:
+            batch_groups.append(list(range(cursor, total_count)))
+            break
+
+        probe_size = min(effective_batch_size, remaining_count)
+        current_mean_area = sum(sorted_areas[cursor : cursor + probe_size]) / probe_size
+        ratio = 1 if base_mean_area <= 0 else current_mean_area / base_mean_area
+
+        candidate_batch_size = effective_batch_size
+        threshold = 4
+        while (
+            ratio >= threshold
+            and candidate_batch_size // 2 >= min_dynamic_batch_size
+        ):
+            candidate_batch_size //= 2
+            threshold *= 2
+
+        candidate_batch_size = min(
+            candidate_batch_size,
+            largest_power_of_two_leq(remaining_count),
+        )
+        batch_groups.append(list(range(cursor, cursor + candidate_batch_size)))
+        cursor += candidate_batch_size
+
+    return finalize_mfr_batch_groups(
+        batch_groups,
+        total_count,
+        requested_batch_size,
+    )

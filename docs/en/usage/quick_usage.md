@@ -1,118 +1,47 @@
-# Using MinerU
+# Document library and agent reading {#using-mineru}
 
-## Quick Model Source Configuration
-MinerU uses `huggingface` as the default model source. If users cannot access `huggingface` due to network restrictions, they can conveniently switch the model source to `modelscope` through environment variables:
-```bash
-export MINERU_MODEL_SOURCE=modelscope
-```
-For more information about model source configuration and custom local model paths, please refer to the [Model Source Documentation](./model_source.md) in the documentation.
+Use the library when you need to search, cite, or revisit the same documents. For a one-time conversion of a file or folder to Markdown or ZIP, use `mineru-kit parse` in the [quick start](../quick_start/index.md).
 
-## Quick Usage via Command Line
-MinerU has built-in command line tools that allow users to quickly use MinerU for PDF parsing through the command line:
-```bash
-# Default parsing using pipeline backend
-mineru -p <input_path> -o <output_path>
-```
-> [!TIP]
->- `<input_path>`: Local PDF/image file or directory
->- `<output_path>`: Output directory
->
-> For more information about output files, please refer to [Output File Documentation](../reference/output_files.md).
+## Parse a file into the library {#quick-usage-via-command-line}
 
-> [!NOTE]
-> The command line tool will automatically attempt cuda/mps acceleration on Linux and macOS systems. 
-> Windows users who need cuda acceleration should visit the [PyTorch official website](https://pytorch.org/get-started/locally/) to select the appropriate command for their cuda version to install acceleration-enabled `torch` and `torchvision`.
-
+Start the local library service, then try the `report.html` from the [quick start](../quick_start/index.md). The parsed result is kept in the library, and the command's JSON response is written to `parsed.json`. Native HTML is parsed in full using Flash.
 
 ```bash
-# Or specify vlm backend for parsing
-mineru -p <input_path> -o <output_path> -b vlm-transformers
+mineru server start
+mineru parse report.html --wait 600 --json > parsed.json
 ```
-> [!TIP]
-> The vlm backend additionally supports `vllm`/`lmdeploy` acceleration. Compared to the `transformers` backend, inference speed can be significantly improved. You can check the installation method for the complete package supporting `vllm`/`lmdeploy` acceleration in the [Extension Modules Installation Guide](../quick_start/extension_modules.md).
 
-If you need to adjust parsing options through custom parameters, you can also check the more detailed [Command Line Tools Usage Instructions](./cli_tools.md) in the documentation.
+On completion, `content` contains the returned text and its `content_ranges`. Each range has a `start` and an `end` locator with the actual document ID, tier, and content position. To write a complete Markdown file, use `-o`. [Parsing, exporting, and waiting](cli_tools.md)
 
-## Advanced Usage via API, WebUI, http-client/server
+## Search and read cached content {#library-search-and-continuation}
 
-- Direct Python API calls: [Python Usage Example](https://github.com/opendatalab/MinerU/blob/master/demo/demo.py)
-- FastAPI calls:
-  ```bash
-  mineru-api --host 0.0.0.0 --port 8000
-  ```
-  >[!TIP]
-  >Access `http://127.0.0.1:8000/docs` in your browser to view the API documentation.
-- Start Gradio WebUI visual frontend:
-  ```bash
-  # Using pipeline/vlm-transformers/vlm-http-client backends
-  mineru-gradio --server-name 0.0.0.0 --server-port 7860
-  # Or using vlm-vllm-engine/pipeline backends (requires vllm environment)
-  mineru-gradio --server-name 0.0.0.0 --server-port 7860 --enable-vllm-engine true
-  # Or using vlm-lmdeploy-engine/pipeline backends (requires lmdeploy environment)
-  mineru-gradio --server-name 0.0.0.0 --server-port 7860 --enable-lmdeploy-engine true
-  ```
-  >[!TIP]
-  >
-  >- Access `http://127.0.0.1:7860` in your browser to use the Gradio WebUI.
+```bash
+mineru search "MinerU" --json
+```
 
-- Using `http-client/server` method:
-  ```bash
-  # Start openai compatible server (requires vllm or lmdeploy environment)
-  mineru-openai-server
-  # Or start vllm server (requires vllm environment)
-  mineru-openai-server --engine vllm --port 30000
-  # Or start lmdeploy server (requires lmdeploy environment)
-  mineru-openai-server --engine lmdeploy --server-port 30000
-  ``` 
-  >[!TIP]
-  >In another terminal, connect to vllm server via http client (only requires CPU and network, no vllm environment needed)
-  > ```bash
-  > mineru -p <input_path> -o <output_path> -b vlm-http-client -u http://127.0.0.1:30000
-  > ```
+Search results provide a document `short_id`, snippet, and available paths. To read a specific position from the file you just parsed, copy `content.content_ranges[0].start` from `parsed.json` and pass it as the first argument to `mineru read`. With Bash and `jq`, the following commands pass that locator directly to the CLI.
 
-> [!NOTE]
-> All officially supported `vllm/lmdeploy` parameters can be passed to MinerU through command line arguments, including the following commands: `mineru`, `mineru-openai-server`, `mineru-gradio`, `mineru-api`.
-> We have compiled some commonly used parameters and usage methods for `vllm/lmdeploy`, which can be found in the documentation [Advanced Command Line Parameters](./advanced_cli_parameters.md).
+```bash
+locator=$(jq -er '.content.content_ranges[0].start' parsed.json) &&
+  mineru read "$locator" --json
+```
 
-## Extending MinerU Functionality with Configuration Files
+This reads the start of the first returned range from the cache. If a read response includes a `next_request`, pass its `locator` to the next read and supply `--after` when `after` has a value. In text mode, the `<!-- Next: ... -->` marker gives the next command.
 
-MinerU is now ready to use out of the box, but also supports extending functionality through configuration files. You can edit `mineru.json` file in your user directory to add custom configurations.  
+## Read additional PDF pages {#pdf-page-selection}
 
->[!IMPORTANT]
->The `mineru.json` file will be automatically generated when you use the built-in model download command `mineru-models-download`, or you can create it by copying the [configuration template file](https://github.com/opendatalab/MinerU/blob/master/mineru.template.json) to your user directory and renaming it to `mineru.json`.  
+`mineru parse document.pdf` requests the first 10 pages by default. To read page 11, request that page before using the locator in the response. To export the entire PDF, request all pages explicitly.
 
-Here are some available configuration options:  
+```bash
+mineru parse document.pdf --pages 11 --wait 600 --json
+mineru parse document.pdf --pages all -o document.md --wait 600
+```
 
-- `latex-delimiter-config`: 
-    * Used to configure LaTeX formula delimiters
-    * Defaults to `$` symbol, can be modified to other symbols or strings as needed.
-  
-- `llm-aided-config`:
-    * Used to configure parameters for LLM-assisted title hierarchy
-    * Compatible with all LLM models supporting `openai protocol`, defaults to using Alibaba Cloud Bailian's `qwen3-next-80b-a3b-instruct` model. 
-    * You need to configure your own API key and set `enable` to `true` to enable this feature.
-    * If your API provider does not support the `enable_thinking` parameter, please manually remove it.
-        * For example, in your configuration file, the `llm-aided-config` section may look like:
-          ```json
-          "llm-aided-config": {
-             "api_key": "your_api_key",
-             "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-             "model": "qwen3-next-80b-a3b-instruct",
-             "enable_thinking": false,
-             "enable": false
-          }
-          ```
-        * To remove the `enable_thinking` parameter, simply delete the line containing `"enable_thinking": false`, resulting in:
-          ```json
-          "llm-aided-config": {
-             "api_key": "your_api_key",
-             "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-             "model": "qwen3-next-80b-a3b-instruct",
-             "enable": false
-          }
-          ```
-  
-- `models-dir`: 
-    * Used to specify local model storage directory
-    * Please specify model directories for `pipeline` and `vlm` backends separately.
-    * After specifying the directory, you can use local models by configuring the environment variable `export MINERU_MODEL_SOURCE=local`.
+PDF pages start at 1. `1-5,8,r1` selects the first five pages, page eight, and the last page. `--pages` sets the requested pages, `--limit` bounds one terminal response, and `-o` writes the complete requested range. After a wait timeout, repeat the same parse command to keep waiting. [PDF page ranges](../../next/page-ranges.md)
+
+## Services and configuration
+
+- [Prepare models for offline use](model_source.md){#quick-model-source-configuration} or look up [model paths and backends](model_source.md){#extending-mineru-functionality-with-configuration-files}.
+- [Deploy a parsing service](../deployment/index.md){#advanced-usage-via-api-webui-and-services} or [connect the WebUI to an existing service](webui.md).
+- [Configure title leveling and cross-page table continuation](model_source.md#llm-post-processing){#configuring-llm-aided-post-processing-with-configyaml}.
+- Library usage and diagnostic telemetry is enabled initially. Inspect it with `mineru telemetry preview`, disable collection and sending with `mineru telemetry disable`, or set `MINERU_TELEMETRY_DISABLED=1` before starting the service. [Telemetry scope and controls](../../next/telemetry-minimum.md)

@@ -1,0 +1,87 @@
+"""验证解析成功不能绕过发布包的 Python 和二进制支持声明。"""
+
+import json
+import tomllib
+from pathlib import Path
+
+import pytest
+from packaging.requirements import Requirement
+
+from scripts.check_transformers5_dependencies import (
+    check_backend_dependencies,
+    is_expected_transformers_conflict,
+    verify_wheels,
+)
+
+
+@pytest.mark.parametrize(
+    ("transformers_version", "platform", "package", "extra", "expected"),
+    [
+        ("5.10.1", "linux", "mineru", "full", True),
+        ("5.10.1", "linux", "mineru", "all", True),
+        ("5.10.1", "linux", "mineru", "base", False),
+        ("5.10.1", "linux", "mineru", "torch", False),
+        ("5.10.1", "linux", "mineru-vl-utils", "vllm", False),
+        ("5.14.0", "linux", "mineru", "full", False),
+        (None, "linux", "mineru", "full", False),
+        ("5.10.1", "windows", "mineru", "full", False),
+        ("5.10.1", "macos", "mineru-vl-utils", "mlx", True),
+    ],
+)
+def test_expected_transformers_conflict(
+    transformers_version: str | None, platform: str, package: str, extra: str, expected: bool
+) -> None:
+    """验证只有指定版本、平台和包扩展的组合会被标记为预期冲突。"""
+    assert is_expected_transformers_conflict(transformers_version, platform, package, extra) is expected
+
+
+@pytest.mark.parametrize(
+    ("sys_platform", "machine", "expected"),
+    [
+        ("linux", "x86_64", True),
+        ("linux", "aarch64", True),
+        ("linux", "ppc64le", False),
+        ("darwin", "arm64", False),
+        ("win32", "AMD64", False),
+        ("win32", "ARM64", False),
+    ],
+)
+def test_webgpu_dependency_matches_linux_wheel_platforms(sys_platform: str, machine: str, expected: bool) -> None:
+    """基础包仅在有 WebGPU 插件 wheel 的 Linux 架构上声明该依赖。"""
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    dependencies = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["dependencies"]
+    requirements = map(Requirement, dependencies)
+    webgpu = next(requirement for requirement in requirements if requirement.name == "onnxruntime-ep-webgpu")
+    assert webgpu.marker is not None
+    assert webgpu.marker.evaluate({"sys_platform": sys_platform, "platform_machine": machine}) is expected
+
+
+@pytest.mark.parametrize("platform", ["windows", "linux", "macos-intel"])
+def test_runtime_and_magika_distribution_identity(platform: str) -> None:
+    """求解成功后仍拒绝共享模块的发行包冲突及旧 Magika 依赖。"""
+    runtime = "onnxruntime-directml" if platform == "windows" else "onnxruntime"
+    other_runtime = "onnxruntime" if platform == "windows" else "onnxruntime-directml"
+    selected = {"gradio", runtime, "mineru-llama-cpp", "mineru-magika"}
+    assert check_backend_dependencies(selected, "mineru", "base", platform) == []
+    assert check_backend_dependencies(selected | {other_runtime}, "mineru", "base", platform)
+    assert check_backend_dependencies(selected | {"magika"}, "mineru", "base", platform)
+    assert check_backend_dependencies(selected - {"mineru-magika"}, "mineru", "base", platform)
+
+
+def test_python_metadata_is_checked_without_binary_wheel_option(tmp_path: Path) -> None:
+    """模拟求解器放过旧包的情况，即使不查 wheel 也必须拒绝超出声明的 Python。"""
+    metadata = {"info": {"requires_python": ">=3.10,<3.14"}, "urls": [{"filename": "sample-1.0-py3-none-any.whl"}]}
+    (tmp_path / "sample-1.0.json").write_text(json.dumps(metadata))
+    errors = verify_wheels("sample==1.0", "linux", "3.14", tmp_path, check_wheels=False)
+    assert len(errors) == 1
+    assert "Python 3.14 excluded" in errors[0]
+
+
+def test_binary_wheel_check_uses_target_python_and_platform(tmp_path: Path) -> None:
+    """其他平台的旧 ABI wheel 不能冒充目标环境的可安装发行文件。"""
+    metadata = {"info": {"requires_python": ">=3.10"}, "urls": [{"filename": "sample-1.0-cp313-cp313-win_amd64.whl"}]}
+    (tmp_path / "sample-1.0.json").write_text(json.dumps(metadata))
+    assert not verify_wheels("sample==1.0", "linux", "3.14", tmp_path, check_wheels=False)
+    errors = verify_wheels("sample==1.0", "linux", "3.14", tmp_path, check_wheels=True)
+    assert len(errors) == 1
+    assert "no wheel for linux Python 3.14" in errors[0]

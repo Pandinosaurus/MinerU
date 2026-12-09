@@ -1,86 +1,93 @@
-# Deploying MinerU with Docker
+# Docker Deployment (MinerU 4.x / NVIDIA)
 
-MinerU provides a convenient Docker deployment method, which helps quickly set up the environment and solve some tricky environment compatibility issues.
+The general Docker setup targets Linux with NVIDIA GPUs (WSL2 on Windows). Install directly on macOS for Apple Silicon; this Docker workflow does not provide MPS acceleration. Docker deployment for non-NVIDIA devices is pending an update; see the [legacy guides](../usage/compatibility.md) in the meantime — their dedicated Dockerfiles stay on `mineru<4`.
 
-## Build Docker Image using Dockerfile
+## Build the image
 
-```bash
-wget https://gcore.jsdelivr.net/gh/opendatalab/MinerU@master/docker/global/Dockerfile
-docker build -t mineru:latest -f Dockerfile .
-```
-
-> [!TIP]
-> The [Dockerfile](https://github.com/opendatalab/MinerU/blob/master/docker/global/Dockerfile) uses `vllm/vllm-openai:v0.10.1.1` as the base image by default. This version of vLLM v1 engine has limited support for GPU models. 
-> If you cannot use vLLM accelerated inference on Turing and earlier architecture GPUs, you can resolve this issue by changing the base image to `vllm/vllm-openai:v0.10.2`.
-
-## Docker Description
-
-MinerU's Docker uses `vllm/vllm-openai` as the base image, so it includes the `vllm` inference acceleration framework and necessary dependencies by default. Therefore, on compatible devices, you can directly use `vllm` to accelerate VLM model inference.
-
-> [!NOTE]
-> Requirements for using `vllm` to accelerate VLM model inference:
-> 
-> - Device must have Volta architecture or later graphics cards with 8GB+ available VRAM.
-> - The host machine's graphics driver should support CUDA 12.8 or higher; You can check the driver version using the `nvidia-smi` command.
-> - Docker container must have access to the host machine's graphics devices.
-
-## Start Docker Container
+Run from a repository root containing the 4.x Dockerfile:
 
 ```bash
-docker run --gpus all \
-  --shm-size 32g \
-  -p 30000:30000 -p 7860:7860 -p 8000:8000 \
-  --ipc=host \
-  -it mineru:latest \
-  /bin/bash
+docker build -t mineru:4 -f docker/global/Dockerfile .
 ```
 
-After executing this command, you will enter the Docker container's interactive terminal with some ports mapped for potential services. You can directly run MinerU-related commands within the container to use MinerU's features.
-You can also directly start MinerU services by replacing `/bin/bash` with service startup commands. For detailed instructions, please refer to the [Start the service via command](https://opendatalab.github.io/MinerU/usage/quick_usage/#advanced-usage-via-api-webui-http-clientserver).
+The Dockerfile installs `mineru[torch]>=4.0,<5` and reuses the vLLM bundled with the base image. The default image uses vLLM 0.30.0 with CUDA 13.0. For CUDA 12.9, comment out the default `FROM` line and uncomment the `v0.29.0-cu129` line. Ensure the host driver supports the selected runtime.
 
-## Start Services Directly with Docker Compose
+Build-time downloads explicitly select Torch small models and original vLLM weights. Runtime selection is also fixed with `MINERU_MODEL_SMALL_BACKEND=torch` and `MINERU_MODEL_VLM_ENGINE=vllm`. A build machine without a GPU can therefore prepare the correct weights, while inference still requires matching GPU hardware. The China Dockerfile uses ModelScope; the global version uses Hugging Face.
 
-We provide a [compose.yaml](https://github.com/opendatalab/MinerU/blob/master/docker/compose.yaml) file that you can use to quickly start MinerU services.
+### Image provenance and version checks
+
+The image installs the package-index range `mineru[torch]>=4.0,<5`; it does **not** install the repository checkout used as the build context, and a version-range install is not locked by the image tag. Building from a development branch or patched checkout still produces a package-index image, and rebuilding the same tag later may install a different 4.x. Two paths cover the different needs:
+
+| Path | Version source | Use it for |
+| --- | --- | --- |
+| Release image (`docker/global/Dockerfile`, `docker/china/Dockerfile`) | Package-index range `mineru[torch]>=4.0,<5` | Production deployments |
+| Source-debug container (release image + mounted checkout) | Your working copy / commit | Verifying a development branch, debugging, reproducing a patch |
+
+Build the range-based image, read the installed version, and add a matching tag. An image tag does not pin pip dependency resolution:
 
 ```bash
-# Download compose.yaml file
-wget https://gcore.jsdelivr.net/gh/opendatalab/MinerU@master/docker/compose.yaml
+docker build -t mineru:4 -f docker/global/Dockerfile .
+MINERU_IMAGE_VERSION=$(docker run --rm mineru:4 python3 -c 'from mineru.version import __version__; print(__version__)')
+docker tag mineru:4 "mineru:${MINERU_IMAGE_VERSION}"
 ```
 
->[!NOTE]
->
->- The `compose.yaml` file contains configurations for multiple services of MinerU, you can choose to start specific services as needed.
->- Different services might have additional parameter configurations, which you can view and edit in the `compose.yaml` file.
->- Due to the pre-allocation of GPU memory by the `vllm` inference acceleration framework, you may not be able to run multiple `vllm` services simultaneously on the same machine. Therefore, ensure that other services that might use GPU memory have been stopped before starting the `vlm-openai-server` service or using the `vlm-vllm-engine` backend.
+To pin MinerU, change `mineru[torch]>=4.0,<5` in the selected Dockerfile to an exact validated version, such as `mineru[torch]==4.1.2`, then rebuild and verify the installed version. Fully reproducible builds also require a pinned base-image digest and dependency resolution.
 
----
+To test a specific source revision, build the release image once, then install your checkout inside a **source-debug container**. It depends on the host mount and is not distributable:
 
-### Start OpenAI-compatible server service
-connect to `openai-server` via `vlm-http-client` backend
-  ```bash
-  docker compose -f compose.yaml --profile openai-server up -d
-  ```
-  >[!TIP]
-  >In another terminal, connect to openai server via http client (only requires CPU and network, no vllm environment needed)
-  > ```bash
-  > mineru -p <input_path> -o <output_path> -b vlm-http-client -u http://<server_ip>:30000
-  > ```
+```bash
+docker run --gpus all --shm-size 32g --ipc=host -it \
+  -v "$PWD":/src mineru:4 /bin/bash -c \
+  "python3 -m pip install -e '/src[torch]' && mineru-kit parse /src/document.pdf -o /src/document.md"
+```
 
----
+A distributable source image instead copies the source at build time; keep the commit SHA in the tag:
 
-### Start Web API service
-  ```bash
-  docker compose -f compose.yaml --profile api up -d
-  ```
-  >[!TIP]
-  >Access `http://<server_ip>:8000/docs` in your browser to view the API documentation.
+```dockerfile
+FROM mineru:4
+COPY . /src
+RUN python3 -m pip install "/src[torch]"
+```
 
----
+After replacing the installed package with a different source revision, re-check that the image's pre-downloaded models still satisfy it: `mineru-kit models verify --tier standard --small-backend torch --vlm-engine vllm` exits non-zero when model files are incomplete. `verify` is a file check, not an inference acceptance test.
 
-### Start Gradio WebUI service
-  ```bash
-  docker compose -f compose.yaml --profile gradio up -d
-  ```
-  >[!TIP]
-  >
-  >- Access `http://<server_ip>:7860` in your browser to use the Gradio WebUI.
+## Interactive container
+
+```bash
+docker run --gpus all --shm-size 32g --ipc=host \
+  -p 7860:7860 -p 8000:8000 -p 8002:8002 -p 30000:30000 \
+  -it mineru:4 /bin/bash
+```
+
+Start the WebUI inside the container:
+
+```bash
+mineru-kit webui --server-name 0.0.0.0 --server-port 7860
+```
+
+## Docker Compose
+
+These commands use the Compose configuration in the same checkout and the locally built `mineru:4` image. Choose a service profile as needed; running multiple model services together requires planning GPU and memory allocation.
+
+```bash
+docker compose -f docker/compose.yaml --profile webui up -d
+docker compose -f docker/compose.yaml --profile api up -d
+docker compose -f docker/compose.yaml --profile router up -d
+docker compose -f docker/compose.yaml --profile openai-server up -d
+```
+
+| Profile | Address / health check | Purpose |
+| --- | --- | --- |
+| `webui` | `http://127.0.0.1:7860` | Document UI; service name `mineru-webui` |
+| `api` | `http://127.0.0.1:8000/v1/health` | V1 document parsing API |
+| `router` | `http://127.0.0.1:8002/v1/health` | Multi-service / multi-GPU V1 entrypoint |
+| `openai-server` | `http://127.0.0.1:30000/health` | OpenAI-compatible VLM inference, not the parsing API |
+
+Inspect configuration and logs:
+
+```bash
+docker compose -f docker/compose.yaml --profile webui config
+docker compose -f docker/compose.yaml logs mineru-webui
+```
+
+When upgrading from the old Compose file, change the `gradio` profile to `webui` and the service name to `mineru-webui`. Adjust mounts, GPU `device_ids`, and ports for your deployment. See [SDK and API](../usage/sdk_api.md).

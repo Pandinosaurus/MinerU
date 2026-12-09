@@ -1,44 +1,47 @@
-# MinerU 扩展模块安装指南
-MinerU 支持根据不同需求，按需安装扩展模块，以增强功能或支持特定的模型后端。
+# 扩展模块安装
 
-## 常见场景
+所有示例面向 MinerU 4.x，在已激活的虚拟环境中执行。
 
-### 核心功能安装
-`core` 模块是 MinerU 的核心依赖，包含了除`vllm`/`lmdeploy`外的所有功能模块。安装此模块可以确保 MinerU 的基本功能正常运行。
+| 安装方式 | 包含能力 | 适用场景 |
+| --- | --- | --- |
+| `mineru>=4.0,<5` | ONNX、llama.cpp、WebUI、SDK/API；Apple Silicon 自动包含 Torch | 原生文档、ONNX 小模型（4.1 支持自动 GPU/CPU 选型）、llama.cpp 或连接已有服务 |
+| `mineru[torch]>=4.0,<5` | 基础包 + Torch、Torchvision、Transformers、Accelerate | 使用 Torch 小模型，VLM 引擎独立选择 |
+| `mineru[full]>=4.0,<5` | Torch extra + Linux 上的 vLLM / Windows 上的 LMDeploy | 支持设备上的高吞吐部署 |
+
 ```bash
-uv pip install "mineru[core]"
+uv pip install -U "mineru[torch]>=4.0,<5"
 ```
 
----
+或安装平台对应的推理引擎：
 
-### 使用`vllm`加速 VLM 模型推理
-> [!NOTE]
-> `vllm`和`lmdeploy`对vlm的推理加速效果和使用方式几乎相同，您可以根据实际情况选择其中之一进行安装和使用，但不建议同时安装这两个模块，以避免潜在的依赖冲突。
-
-`vllm` 模块提供了对 VLM 模型推理的加速支持，适用于具有 Volta 及以后架构的显卡（8G 显存及以上）。安装此模块可以显著提升模型推理速度。
 ```bash
-uv pip install "mineru[core,vllm]"
+uv pip install -U "mineru[full]>=4.0,<5"
 ```
-> [!TIP]
-> 如在安装包含`vllm`的扩展包过程中发生异常，请参考 [vllm 官方文档](https://docs.vllm.ai/en/latest/getting_started/installation/index.html) 尝试解决，或直接使用 [Docker](./docker_deployment.md) 方式部署镜像。
 
----
+!!! note "Windows 平台提示"
+    基础包在 Windows 上已支持调用 NVIDIA、AMD、Intel 等多家主流 GPU 进行推理加速。若安装 `mineru[torch]` 或 `mineru[full]` 并在 Windows 上启用 **NVIDIA CUDA 加速与高吞吐部署**，需额外安装 **CUDA** 与**支持 CUDA 的 GPU 版 PyTorch**，详见 [Windows CUDA 加速](../faq/index.md#windows-cuda-acceleration)；计划通过 WSL2 使用 vLLM 获取最佳吞吐量时，请先阅读 [Windows 上使用 WSL2 部署说明](../faq/index.md#windows-wsl2)（WSL2 中必须安装 `full` 包）。
 
-### 使用`lmdeploy`加速 VLM 模型推理
-> [!NOTE]
-> `vllm`和`lmdeploy`对vlm的推理加速效果和使用方式几乎相同，您可以根据实际情况选择其中之一进行安装和使用，但不建议同时安装这两个模块，以避免潜在的依赖冲突。
+`all` 是 `full` 的组合别名。`core`、`pipeline`、`vlm`、`vllm`、`lmdeploy`、`gradio` 不再是 MinerU 4.0 的 extras。档位名称也不是 extra。
 
-`lmdeploy` 模块提供了对 VLM 模型推理的加速支持，适用于具有 Volta 及以后架构的显卡（8G 显存及以上）。安装此模块可以显著提升模型推理速度。
+## 可选引擎约束
+
+当前声明 `torch>=2.7.0,<3`、`transformers>=5.10.1,<6`、Linux `vllm>=0.29.0,<0.31.0`、Windows `lmdeploy>=0.17.0,<0.19`。Python 支持范围还应与这些依赖实际提供的 wheel 取交集。升级已有厂商环境前，先确认它是否属于[旧平台适配](../usage/compatibility.md)。
+
+Apple Silicon 的默认 VLM 是 llama.cpp。
+
+WebUI 使用 Gradio 6，包含本地 PDF.js 预览资源，无需额外安装 `gradio-pdf`。独立 UI 环境可用基础包，通过 `mineru-kit webui --api-url http://127.0.0.1:8000` 连接推理服务。
+
+## 升级已有环境
+
+先停止该环境的 MinerU 服务，再用原安装工具升级并保留需要的 extras，完成后确认版本、依赖与模型配置。模型下载与推理使用相同的 `model.small_backend` 和 `model.vlm.engine`，详见[模型源说明](../usage/model_source.md)。
+
+## Apple Silicon 显式使用 MLX
+
+MLX 是可选引擎，必须显式选择。独立服务入口要求 Apple Silicon、macOS 14 或更新版本，以及 `mlx-vlm>=0.7.0,<0.8.0`；不存在 `mineru[mlx]` extra。
+
 ```bash
-uv pip install "mineru[core,lmdeploy]"
+uv pip install "mlx-vlm>=0.7.0,<0.8.0"
+mineru-kit vlm-server --engine mlx --port 30000
 ```
-> [!TIP]
-> 如在安装包含`lmdeploy`的扩展包过程中发生异常，请参考 [lmdeploy 官方文档](https://lmdeploy.readthedocs.io/en/latest/get_started/installation.html) 尝试解决。
 
----
-
-### 安装轻量版client连接兼容openai服务器使用
-如果您需要在边缘设备上安装轻量版的 client 端以连接兼容 openai 接口的服务端来使用vlm模式，可以安装mineru的基础包，非常轻量，适合在只有cpu和网络连接的设备上使用。
-```bash
-uv pip install mineru
-```
+进程内解析配置 `model.vlm.engine: mlx`；macOS 的 auto 仍选择 llama.cpp。

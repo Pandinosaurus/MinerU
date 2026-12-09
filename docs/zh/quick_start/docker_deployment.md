@@ -1,85 +1,93 @@
-# 使用docker部署Mineru
+# Docker 部署（MinerU 4.x / NVIDIA）
 
-MinerU提供了便捷的docker部署方式，这有助于快速搭建环境并解决一些棘手的环境兼容问题。
+通用 Docker 面向 Linux NVIDIA 环境（Windows 使用 WSL2）。Apple Silicon 使用 macOS 原生安装；此 Docker 流程不提供 MPS 加速。非 NVIDIA 设备的 Docker 部署方案待更新，期间可参考[旧平台指南](../usage/compatibility.md)，其专用 Docker 保持 `mineru<4`。
 
-## 使用 Dockerfile 构建镜像
+## 构建镜像
 
-```bash
-wget https://gcore.jsdelivr.net/gh/opendatalab/MinerU@master/docker/china/Dockerfile
-docker build -t mineru:latest -f Dockerfile .
-```
-
-> [!TIP]
-> [Dockerfile](https://github.com/opendatalab/MinerU/blob/master/docker/china/Dockerfile)默认使用`vllm/vllm-openai:v0.10.1.1`作为基础镜像，
-> 该版本的vLLM v1 engine对显卡型号支持有限，如您无法在Turing及更早架构的显卡上使用vLLM加速推理，可通过更改基础镜像为`vllm/vllm-openai:v0.10.2`来解决该问题。
-
-## Docker说明
-
-Mineru的docker使用了`vllm/vllm-openai`作为基础镜像，因此在docker中默认集成了`vllm`推理加速框架和必需的依赖环境。因此在满足条件的设备上，您可以直接使用`vllm`加速VLM模型推理。
-> [!NOTE]
-> 使用`vllm`加速VLM模型推理需要满足的条件是：
-> 
-> - 设备包含Volta及以后架构的显卡，且可用显存大于等于8G。
-> - 物理机的显卡驱动应支持CUDA 12.8或更高版本，可通过`nvidia-smi`命令检查驱动版本。
-> - docker中能够访问物理机的显卡设备。
-
-
-## 启动 Docker 容器
+在包含本次 4.x Dockerfile 的仓库根目录执行：
 
 ```bash
-docker run --gpus all \
-  --shm-size 32g \
-  -p 30000:30000 -p 7860:7860 -p 8000:8000 \
-  --ipc=host \
-  -it mineru:latest \
-  /bin/bash
+docker build -t mineru:4 -f docker/china/Dockerfile .
 ```
 
-执行该命令后，您将进入到Docker容器的交互式终端，并映射了一些端口用于可能会使用的服务，您可以直接在容器内运行MinerU相关命令来使用MinerU的功能。
-您也可以直接通过替换`/bin/bash`为服务启动命令来启动MinerU服务，详细说明请参考[通过命令启动服务](https://opendatalab.github.io/MinerU/zh/usage/quick_usage/#apiwebuihttp-clientserver)。
+Dockerfile 安装 `mineru[torch]>=4.0,<5`，并复用基础镜像自带的 vLLM。默认镜像使用 vLLM 0.30.0 和 CUDA 13.0。需要 CUDA 12.9 时，注释掉默认的 `FROM` 行，取消 `v0.29.0-cu129` 行的注释，并确保主机驱动支持所选运行时。
 
-## 通过 Docker Compose 直接启动服务
+构建时明确下载 Torch 小模型和 vLLM 原始权重，运行时也固定 `MINERU_MODEL_SMALL_BACKEND=torch`、`MINERU_MODEL_VLM_ENGINE=vllm`。这允许无 GPU 构建机准备正确的权重，实际推理仍需要匹配的 GPU。国内 Dockerfile 使用 ModelScope，国际版本使用 Hugging Face。
 
-我们提供了[compose.yml](https://github.com/opendatalab/MinerU/blob/master/docker/compose.yaml)文件，您可以通过它来快速启动MinerU服务。
+### 镜像版本来源与确认
+
+镜像从包索引安装区间 `mineru[torch]>=4.0,<5`，**不会**安装作为构建上下文的仓库源码；区间安装不随镜像 tag 锁定。即使从开发分支或打过补丁的 checkout 构建，得到的仍是包索引版本镜像；之后用同一 tag 重建也可能装到其他 4.x 版本。两条路径对应不同需求：
+
+| 路径 | 版本来源 | 适用场景 |
+| --- | --- | --- |
+| 正式版镜像（`docker/global/Dockerfile`、`docker/china/Dockerfile`） | 包索引区间 `mineru[torch]>=4.0,<5` | 生产部署 |
+| 源码调试容器（正式版镜像 + 挂载 checkout） | 你的工作副本 / 提交 | 验证开发分支、调试、复现补丁 |
+
+先构建区间版本镜像，再读取实际安装版本并添加相应 tag。镜像 tag 本身不固定 pip 的依赖选择：
 
 ```bash
-# 下载 compose.yaml 文件
-wget https://gcore.jsdelivr.net/gh/opendatalab/MinerU@master/docker/compose.yaml
+docker build -t mineru:4 -f docker/china/Dockerfile .
+MINERU_IMAGE_VERSION=$(docker run --rm mineru:4 python3 -c 'from mineru.version import __version__; print(__version__)')
+docker tag mineru:4 "mineru:${MINERU_IMAGE_VERSION}"
 ```
->[!NOTE]
->  
->- `compose.yaml`文件中包含了MinerU的多个服务配置，您可以根据需要选择启动特定的服务。
->- 不同的服务可能会有额外的参数配置，您可以在`compose.yaml`文件中查看并编辑。
->- 由于`vllm`推理加速框架预分配显存的特性，您可能无法在同一台机器上同时运行多个`vllm`服务，因此请确保在启动`vlm-openai-server`服务或使用`vlm-vllm-engine`后端时，其他可能使用显存的服务已停止。
 
----
+需要固定 MinerU 版本时，在所用 Dockerfile 的安装行将 `mineru[torch]>=4.0,<5` 改为经过验证的精确版本，例如 `mineru[torch]==4.1.2`，然后重新构建并核对安装版本。完整可复现构建还需要固定基础镜像 digest 和依赖解析结果。
 
-### 启动 openai兼容接口 服务
-并通过`vlm-http-client`后端连接`openai-server`
-  ```bash
-  docker compose -f compose.yaml --profile openai-server up -d
-  ```
-  >[!TIP]
-  >在另一个终端中通过http client连接openai server（只需cpu与网络，不需要vllm环境）
-  > ```bash
-  > mineru -p <input_path> -o <output_path> -b vlm-http-client -u http://<server_ip>:30000
-  > ```
+要测试特定源码版本，先构建正式版镜像，再在**源码调试容器**内安装 checkout。它依赖宿主机挂载，不可分发：
 
----
+```bash
+docker run --gpus all --shm-size 32g --ipc=host -it \
+  -v "$PWD":/src mineru:4 /bin/bash -c \
+  "python3 -m pip install -e '/src[torch]' && mineru-kit parse /src/document.pdf -o /src/document.md"
+```
 
-### 启动 Web API 服务
-  ```bash
-  docker compose -f compose.yaml --profile api up -d
-  ```
-  >[!TIP]
-  >在浏览器中访问 `http://<server_ip>:8000/docs` 查看API文档。
+可分发的源码镜像应在构建时复制源码；tag 记录提交 SHA：
 
----
+```dockerfile
+FROM mineru:4
+COPY . /src
+RUN python3 -m pip install "/src[torch]"
+```
 
-### 启动 Gradio WebUI 服务
-  ```bash
-  docker compose -f compose.yaml --profile gradio up -d
-  ```
-  >[!TIP]
-  > 
-  >- 在浏览器中访问 `http://<server_ip>:7860` 使用 Gradio WebUI。
+替换安装包为其他源码版本后，重新确认镜像内预下载的模型是否仍满足要求：`mineru-kit models verify --tier standard --small-backend torch --vlm-engine vllm` 在模型文件不完整时以非零退出码失败。`verify` 是文件检查，不是推理验收。
+
+## 交互式容器
+
+```bash
+docker run --gpus all --shm-size 32g --ipc=host \
+  -p 7860:7860 -p 8000:8000 -p 8002:8002 -p 30000:30000 \
+  -it mineru:4 /bin/bash
+```
+
+容器内启动 WebUI：
+
+```bash
+mineru-kit webui --server-name 0.0.0.0 --server-port 7860
+```
+
+## Docker Compose
+
+以下命令使用同一仓库中的 Compose 配置和本地构建的 `mineru:4`。按需要选择一个服务 profile；同时启动多个模型服务时需规划显存和 GPU 分配。
+
+```bash
+docker compose -f docker/compose.yaml --profile webui up -d
+docker compose -f docker/compose.yaml --profile api up -d
+docker compose -f docker/compose.yaml --profile router up -d
+docker compose -f docker/compose.yaml --profile openai-server up -d
+```
+
+| Profile | 地址 / 健康检查 | 用途 |
+| --- | --- | --- |
+| `webui` | `http://127.0.0.1:7860` | 文档解析界面，服务名 `mineru-webui` |
+| `api` | `http://127.0.0.1:8000/v1/health` | V1 文档解析 API |
+| `router` | `http://127.0.0.1:8002/v1/health` | 多服务 / 多 GPU V1 入口 |
+| `openai-server` | `http://127.0.0.1:30000/health` | OpenAI 兼容 VLM 推理，不是文档解析 API |
+
+检查配置与日志：
+
+```bash
+docker compose -f docker/compose.yaml --profile webui config
+docker compose -f docker/compose.yaml logs mineru-webui
+```
+
+从旧 Compose 升级时，将 `gradio` profile 改为 `webui`，服务名改为 `mineru-webui`。容器挂载目录、GPU `device_ids` 和端口按部署环境调整。更多接口用法见[SDK 与 API](../usage/sdk_api.md)。

@@ -11,68 +11,46 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os
-import platform
+
+from docvortex.image import resize_image
 import traceback
-from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Union
 
-import cv2
 import numpy as np
-from onnxruntime import (
-    GraphOptimizationLevel,
-    InferenceSession,
-    SessionOptions,
-    get_available_providers,
-    get_device,
-)
-
 from loguru import logger
+from onnxruntime import GraphOptimizationLevel, SessionOptions
 
-
-class EP(Enum):
-    CPU_EP = "CPUExecutionProvider"
-    CUDA_EP = "CUDAExecutionProvider"
-    DIRECTML_EP = "DmlExecutionProvider"
+from ....runtime.onnx import configure_ort_threads, table_ort_session
 
 
 class OrtInferSession:
     def __init__(self, config: Dict[str, Any]):
+        """保留原有会话选项，并使用统一的表格设备与回退策略。"""
         self.logger = logger
 
         model_path = config.get("model_path", None)
         self._verify_model(model_path)
 
-        self.cfg_use_cuda = config.get("use_cuda", None)
-        self.cfg_use_dml = config.get("use_dml", None)
-
-        self.had_providers: List[str] = get_available_providers()
-        EP_list = self._get_ep_list()
-
-        sess_opt = self._init_sess_opts(config)
-        self.session = InferenceSession(
+        self.session = table_ort_session(
             model_path,
-            sess_options=sess_opt,
-            providers=EP_list,
+            sess_options=self._init_sess_opts(config),
+            small_backend=config.get("small_backend"),
         )
-        self._verify_providers()
 
     @staticmethod
     def _init_sess_opts(config: Dict[str, Any]) -> SessionOptions:
+        """保留表格内存选项，线程数交给共享策略处理。"""
         sess_opt = SessionOptions()
         sess_opt.log_severity_level = 4
         sess_opt.enable_cpu_mem_arena = False
         sess_opt.graph_optimization_level = GraphOptimizationLevel.ORT_ENABLE_ALL
 
-        cpu_nums = os.cpu_count()
-        intra_op_num_threads = config.get("intra_op_num_threads", -1)
-        if intra_op_num_threads != -1 and 1 <= intra_op_num_threads <= cpu_nums:
-            sess_opt.intra_op_num_threads = intra_op_num_threads
-
-        inter_op_num_threads = config.get("inter_op_num_threads", -1)
-        if inter_op_num_threads != -1 and 1 <= inter_op_num_threads <= cpu_nums:
-            sess_opt.inter_op_num_threads = inter_op_num_threads
+        configure_ort_threads(
+            sess_opt,
+            intra_op_num_threads=config.get("intra_op_num_threads", 0),
+            inter_op_num_threads=config.get("inter_op_num_threads", 0),
+        )
 
         return sess_opt
 
@@ -80,131 +58,6 @@ class OrtInferSession:
         meta_dict = self.session.get_modelmeta().custom_metadata_map
         content_list = meta_dict[key].splitlines()
         return content_list
-
-    def _get_ep_list(self) -> List[Tuple[str, Dict[str, Any]]]:
-        cpu_provider_opts = {
-            "arena_extend_strategy": "kSameAsRequested",
-        }
-        EP_list = [(EP.CPU_EP.value, cpu_provider_opts)]
-
-        cuda_provider_opts = {
-            "device_id": 0,
-            "arena_extend_strategy": "kNextPowerOfTwo",
-            "cudnn_conv_algo_search": "EXHAUSTIVE",
-            "do_copy_in_default_stream": True,
-        }
-        self.use_cuda = self._check_cuda()
-        if self.use_cuda:
-            EP_list.insert(0, (EP.CUDA_EP.value, cuda_provider_opts))
-
-        self.use_directml = self._check_dml()
-        if self.use_directml:
-            self.logger.info(
-                "Windows 10 or above detected, try to use DirectML as primary provider"
-            )
-            directml_options = (
-                cuda_provider_opts if self.use_cuda else cpu_provider_opts
-            )
-            EP_list.insert(0, (EP.DIRECTML_EP.value, directml_options))
-        return EP_list
-
-    def _check_cuda(self) -> bool:
-        if not self.cfg_use_cuda:
-            return False
-
-        cur_device = get_device()
-        if cur_device == "GPU" and EP.CUDA_EP.value in self.had_providers:
-            return True
-
-        self.logger.warning(
-            "%s is not in available providers (%s). Use %s inference by default.",
-            EP.CUDA_EP.value,
-            self.had_providers,
-            self.had_providers[0],
-        )
-        self.logger.info("!!!Recommend to use rapidocr_paddle for inference on GPU.")
-        self.logger.info(
-            "(For reference only) If you want to use GPU acceleration, you must do:"
-        )
-        self.logger.info(
-            "First, uninstall all onnxruntime pakcages in current environment."
-        )
-        self.logger.info(
-            "Second, install onnxruntime-gpu by `pip install onnxruntime-gpu`."
-        )
-        self.logger.info(
-            "\tNote the onnxruntime-gpu version must match your cuda and cudnn version."
-        )
-        self.logger.info(
-            "\tYou can refer this link: https://onnxruntime.ai/docs/execution-providers/CUDA-EP.html"
-        )
-        self.logger.info(
-            "Third, ensure %s is in available providers list. e.g. ['CUDAExecutionProvider', 'CPUExecutionProvider']",
-            EP.CUDA_EP.value,
-        )
-        return False
-
-    def _check_dml(self) -> bool:
-        if not self.cfg_use_dml:
-            return False
-
-        cur_os = platform.system()
-        if cur_os != "Windows":
-            self.logger.warning(
-                "DirectML is only supported in Windows OS. The current OS is %s. Use %s inference by default.",
-                cur_os,
-                self.had_providers[0],
-            )
-            return False
-
-        cur_window_version = int(platform.release().split(".")[0])
-        if cur_window_version < 10:
-            self.logger.warning(
-                "DirectML is only supported in Windows 10 and above OS. The current Windows version is %s. Use %s inference by default.",
-                cur_window_version,
-                self.had_providers[0],
-            )
-            return False
-
-        if EP.DIRECTML_EP.value in self.had_providers:
-            return True
-
-        self.logger.warning(
-            "%s is not in available providers (%s). Use %s inference by default.",
-            EP.DIRECTML_EP.value,
-            self.had_providers,
-            self.had_providers[0],
-        )
-        self.logger.info("If you want to use DirectML acceleration, you must do:")
-        self.logger.info(
-            "First, uninstall all onnxruntime pakcages in current environment."
-        )
-        self.logger.info(
-            "Second, install onnxruntime-directml by `pip install onnxruntime-directml`"
-        )
-        self.logger.info(
-            "Third, ensure %s is in available providers list. e.g. ['DmlExecutionProvider', 'CPUExecutionProvider']",
-            EP.DIRECTML_EP.value,
-        )
-        return False
-
-    def _verify_providers(self):
-        session_providers = self.session.get_providers()
-        first_provider = session_providers[0]
-
-        if self.use_cuda and first_provider != EP.CUDA_EP.value:
-            self.logger.warning(
-                "%s is not avaiable for current env, the inference part is automatically shifted to be executed under %s.",
-                EP.CUDA_EP.value,
-                first_provider,
-            )
-
-        if self.use_directml and first_provider != EP.DIRECTML_EP.value:
-            self.logger.warning(
-                "%s is not available for current env, the inference part is automatically shifted to be executed under %s.",
-                EP.DIRECTML_EP.value,
-                first_provider,
-            )
 
     def __call__(self, input_content: List[np.ndarray]) -> np.ndarray:
         input_dict = dict(zip(self.get_input_names(), input_content))
@@ -401,14 +254,10 @@ class TablePreprocess:
         Args:
             params(list): a dict list, used to create some operators
         """
-        assert isinstance(
-            self.pre_process_list, list
-        ), "operator config should be a list"
+        assert isinstance(self.pre_process_list, list), "operator config should be a list"
         ops = []
         for operator in self.pre_process_list:
-            assert (
-                isinstance(operator, dict) and len(operator) == 1
-            ), "yaml format error"
+            assert isinstance(operator, dict) and len(operator) == 1, "yaml format error"
             op_name = list(operator)[0]
             param = {} if operator[op_name] is None else operator[op_name]
             op = eval(op_name)(**param)
@@ -421,9 +270,7 @@ class TablePreprocess:
                 "max_len": self.table_max_len,
             }
         }
-        pad_op = {
-            "PaddingTableImage": {"size": [self.table_max_len, self.table_max_len]}
-        }
+        pad_op = {"PaddingTableImage": {"size": [self.table_max_len, self.table_max_len]}}
         normalize_op = {
             "NormalizeImage": {
                 "std": [0.229, 0.224, 0.225],
@@ -444,13 +291,10 @@ class TablePreprocess:
 
 
 class BatchTablePreprocess:
-
     def __init__(self):
         self.preprocess = TablePreprocess()
 
-    def __call__(
-        self, img_list: List[np.ndarray]
-    ) -> Tuple[List[np.ndarray], List[List[float]]]:
+    def __call__(self, img_list: List[np.ndarray]) -> Tuple[List[np.ndarray], List[List[float]]]:
         """批量处理图像
 
         Args:
@@ -480,12 +324,13 @@ class ResizeTableImage:
         self.infer_mode = infer_mode
 
     def __call__(self, data):
+
         img = data["image"]
         height, width = img.shape[0:2]
         ratio = self.max_len / (max(height, width) * 1.0)
         resize_h = int(height * ratio)
         resize_w = int(width * ratio)
-        resize_img = cv2.resize(img, (resize_w, resize_h))
+        resize_img = resize_image(img, (resize_w, resize_h))
         if self.resize_bboxes and not self.infer_mode:
             data["bboxes"] = data["bboxes"] * ratio
         data["image"] = resize_img
